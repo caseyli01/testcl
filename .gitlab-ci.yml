@@ -1,0 +1,215 @@
+stages:
+  - check-database
+  - update-readme
+  - commit-changes
+
+variables:
+  CSV_FILE: "database.csv"
+  README_FILE: "README.md"
+  GIT_DEPTH: 0
+
+# 1. Job to check if database has changed
+check-database-changes:
+  stage: check-database
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache git bash coreutils
+  script: |
+    echo "Checking for changes in $CSV_FILE..."
+
+    if [ ! -f "$CSV_FILE" ]; then
+      echo "CSV file $CSV_FILE not found!"
+      exit 1
+    fi
+
+    CURRENT_HASH=$(sha256sum "$CSV_FILE" | cut -d' ' -f1)
+    echo "Current CSV hash: $CURRENT_HASH"
+
+    if git rev-parse HEAD~1 >/dev/null 2>&1; then
+      PREVIOUS_HASH=$(git show HEAD~1:"$CSV_FILE" 2>/dev/null | sha256sum | cut -d' ' -f1) || PREVIOUS_HASH=""
+      echo "Previous CSV hash: $PREVIOUS_HASH"
+
+      if [ "$CURRENT_HASH" = "$PREVIOUS_HASH" ]; then
+        echo "No changes detected in $CSV_FILE"
+        exit 0
+      else
+        echo "Changes detected in $CSV_FILE!"
+      fi
+    else
+      echo "First commit or no previous version found, proceeding with update"
+    fi
+
+    echo "CHANGES_DETECTED=true" > database_status.env
+    echo "CSV_HASH=$CURRENT_HASH" >> database_status.env
+  artifacts:
+    reports:
+      dotenv: database_status.env
+    paths:
+      - database_status.env
+    expire_in: 1 hour
+  only:
+    changes:
+      - "*.csv"
+      - $CSV_FILE
+
+# 2. Job to process CSV and update README
+update-readme:
+  stage: update-readme
+  image: python:3.11-slim
+  dependencies:
+    - check-database-changes
+  before_script:
+    - pip install pandas
+  script: |
+    python3 << 'EOF'
+    import pandas as pd
+    import datetime, os, json
+
+    csv_file = os.environ.get('CSV_FILE', 'database.csv')
+    readme_file = os.environ.get('README_FILE', 'README.md')
+    ts_file = ".last_timestamp"
+
+    df = pd.read_csv(csv_file)
+
+    # Count statuses
+    completed = (df["status"] == "C").sum()
+    running = (df["status"] == "R").sum()
+    need = (df["status"] == "N").sum()
+
+    now = datetime.datetime.utcnow()
+    avg_time = None
+    est_total = None
+
+    if os.path.exists(ts_file):
+        with open(ts_file) as f:
+            try:
+                last_time = datetime.datetime.fromisoformat(f.read().strip())
+            except Exception:
+                last_time = None
+
+        if last_time:
+            # load previous db to count old completed
+            old_file = "old_database.csv"
+            try:
+                import subprocess
+                subprocess.run(["git", "show", "HEAD~1:"+csv_file], check=True, capture_output=True)
+            except Exception:
+                pass
+
+            old_completed = 0
+            try:
+                old_df = pd.read_csv(old_file)
+                old_completed = (old_df["status"] == "C").sum()
+            except Exception:
+                pass
+
+            new_completed = completed - old_completed
+            if new_completed > 0:
+                elapsed = (now - last_time).total_seconds() / 3600  # hours
+                avg_time = elapsed / new_completed
+                est_total = avg_time * (need + running)
+
+    # Save timestamp
+    with open(ts_file, "w") as f:
+        f.write(now.isoformat())
+
+    stats_text = f"""
+    ## Database Statistics
+
+    **Last Updated:** {now.strftime('%Y-%m-%d %H:%M:%S UTC')}
+
+    | Status     | Count |
+    |------------|-------|
+    | Completed  | {completed} |
+    | Running    | {running} |
+    | Need       | {need} |
+
+    """
+    if avg_time:
+        stats_text += f"- Average time per molecule: {avg_time:.2f} h\n"
+        stats_text += f"- Estimated total time left: {est_total:.2f} h\n"
+    else:
+        stats_text += "- Not enough data yet to estimate times.\n"
+
+    # Update README
+    try:
+        with open(readme_file, 'r') as f:
+            content = f.read()
+    except FileNotFoundError:
+        content = "# Project\n\nAuto-generated statistics.\n"
+
+    start_marker = "## Database Statistics"
+    lines = content.split("\n")
+    new_lines, skip = [], False
+    inserted = False
+    for line in lines:
+        if start_marker in line:
+            new_lines.extend(stats_text.strip().split("\n"))
+            skip = True
+            inserted = True
+            continue
+        if skip and line.startswith("## ") and line != start_marker:
+            skip = False
+        if not skip:
+            new_lines.append(line)
+
+    if not inserted:
+        new_lines.append(stats_text.strip())
+
+    with open(readme_file, "w") as f:
+        f.write("\n".join(new_lines))
+
+    with open("readme_update.env", "w") as f:
+        f.write("README_UPDATED=true\n")
+        f.write(f"TOTAL_COMPLETED={completed}\n")
+        f.write(f"TOTAL_RUNNING={running}\n")
+        f.write(f"TOTAL_NEED={need}\n")
+        f.write(f"UPDATE_TIME={now.isoformat()}\n")
+    EOF
+  artifacts:
+    reports:
+      dotenv: readme_update.env
+    paths:
+      - $README_FILE
+      - readme_update.env
+    expire_in: 1 hour
+  rules:
+    - if: '$CHANGES_DETECTED == "true"'
+
+# 3. Job to commit and push changes
+commit-and-push:
+  stage: commit-changes
+  image: alpine/git:latest
+  dependencies:
+    - update-readme
+  before_script:
+    - git config --global user.email "ci@gitlab.com"
+    - git config --global user.name "GitLab CI"
+  script: |
+    echo "Checking for README changes to commit..."
+
+    if git diff --exit-code $README_FILE; then
+      echo "No changes to commit in $README_FILE"
+      exit 0
+    fi
+
+    echo "Committing README updates..."
+    git add $README_FILE
+
+    COMMIT_MSG="chore: update README with database statistics
+
+    - Completed: $TOTAL_COMPLETED
+    - Running: $TOTAL_RUNNING
+    - Need: $TOTAL_NEED
+    - Updated at: $UPDATE_TIME
+    - Triggered by changes in $CSV_FILE
+
+    [skip ci]"
+
+    git commit -m "$COMMIT_MSG"
+    git push origin $CI_COMMIT_REF_NAME
+  rules:
+    - if: '$README_UPDATED == "true"'
+  only:
+    - main
+    - master
